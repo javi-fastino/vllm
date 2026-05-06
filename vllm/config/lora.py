@@ -14,10 +14,11 @@ from vllm.platforms import current_platform
 from vllm.utils.hashing import safe_hash
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig
+    from vllm.config import ModelConfig, ParallelConfig
     from vllm.config.cache import CacheConfig
 else:
     ModelConfig = Any
+    ParallelConfig = Any
     CacheConfig = Any
 
 logger = init_logger(__name__)
@@ -71,6 +72,14 @@ class LoRAConfig:
     for variable LoRA usage patterns at the cost of increased startup time and
     memory usage. Only takes effect when cudagraph_specialize_lora is True.
     """
+    live_materialized_lora: bool = False
+    """Materialize a single active LoRA into base linear weights.
+
+    This mode avoids LoRA decode kernels by applying adapter deltas directly to
+    base model weights when the adapter is activated, and reverting those deltas
+    when it is reset. It is intended for TP=1 hot-swap serving where at most one
+    adapter is active at a time.
+    """
 
     def compute_hash(self) -> str:
         """
@@ -90,6 +99,7 @@ class LoRAConfig:
         factors.append(self.fully_sharded_loras)
         factors.append(self.lora_dtype)
         factors.append(self.enable_tower_connector_lora)
+        factors.append(self.live_materialized_lora)
         # target_modules affects which modules get LoRA applied
         factors.append(
             tuple(sorted(self.target_modules)) if self.target_modules else None
@@ -109,10 +119,15 @@ class LoRAConfig:
             )
         if envs.VLLM_LORA_ENABLE_DUAL_STREAM and not current_platform.is_cuda_alike():
             raise ValueError("Dual CUDA streams are only supported on CUDA platforms.")
-        if envs.VLLM_LORA_ENABLE_DUAL_STREAM and self.fully_sharded_loras:
+        if self.live_materialized_lora and self.max_loras != 1:
+            raise ValueError(
+                "live_materialized_lora requires max_loras=1 because base weights "
+                "can represent only one materialized adapter at a time."
+            )
+        if self.live_materialized_lora and envs.VLLM_LORA_ENABLE_DUAL_STREAM:
             logger.warning_once(
-                "fully_sharded_loras isn't compatible with "
-                "VLLM_LORA_ENABLE_DUAL_STREAM, set VLLM_LORA_ENABLE_DUAL_STREAM=False"
+                "live_materialized_lora bypasses LoRA decode kernels; "
+                "set VLLM_LORA_ENABLE_DUAL_STREAM=False"
             )
             envs.VLLM_LORA_ENABLE_DUAL_STREAM = False
         return self
@@ -122,3 +137,23 @@ class LoRAConfig:
             self.lora_dtype = model_config.dtype
         elif isinstance(self.lora_dtype, str):
             self.lora_dtype = getattr(torch, self.lora_dtype)
+
+    def verify_with_parallel_config(self, parallel_config: ParallelConfig):
+        if (
+            self.live_materialized_lora
+            and parallel_config.tensor_parallel_size != 1
+        ):
+            raise ValueError("live_materialized_lora currently requires TP=1.")
+
+        if not envs.VLLM_LORA_ENABLE_DUAL_STREAM or not self.fully_sharded_loras:
+            return
+
+        if parallel_config.tensor_parallel_size == 1:
+            return
+
+        logger.warning_once(
+            "fully_sharded_loras isn't compatible with "
+            "VLLM_LORA_ENABLE_DUAL_STREAM when tensor_parallel_size > 1, "
+            "set VLLM_LORA_ENABLE_DUAL_STREAM=False"
+        )
+        envs.VLLM_LORA_ENABLE_DUAL_STREAM = False

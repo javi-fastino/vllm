@@ -116,6 +116,25 @@ class LoRAModelManager:
 
         self.model.lora_manager = self
 
+    def _iter_module_alias_groups(
+        self,
+    ) -> list[list[tuple[str, BaseLayerWithLoRA]]]:
+        groups_by_id: dict[int, list[tuple[str, BaseLayerWithLoRA]]] = {}
+        ordered_ids: list[int] = []
+        for module_name, module in self.modules.items():
+            module_id = id(module)
+            if module_id not in groups_by_id:
+                groups_by_id[module_id] = []
+                ordered_ids.append(module_id)
+            groups_by_id[module_id].append((module_name, module))
+        return [groups_by_id[module_id] for module_id in ordered_ids]
+
+    def _iter_unique_modules(self) -> list[BaseLayerWithLoRA]:
+        return [
+            module_aliases[0][1]
+            for module_aliases in self._iter_module_alias_groups()
+        ]
+
     def _init_punica_wrapper(
         self, max_num_batched_tokens: int, vllm_config: VllmConfig
     ) -> None:
@@ -286,12 +305,20 @@ class LoRAModelManager:
             "Activating LoRA. int id: %d, slot index: %d", lora_model.id, index
         )
         self.lora_index_to_id[index] = lora_model.id
-        for module_name, module in self.modules.items():
-            module_lora = self._get_lora_layer_weights(lora_model, module_name)
+        for module_aliases in self._iter_module_alias_groups():
+            module = module_aliases[0][1]
+            selected_module_name = module_aliases[0][0]
+            module_lora = None
+            for module_name, _module in module_aliases:
+                module_lora = self._get_lora_layer_weights(lora_model, module_name)
+                if module_lora:
+                    selected_module_name = module_name
+                    break
             if not module_lora:
                 module.reset_lora(index)
                 logger.debug(
-                    "No LoRA weights found for module %s, skipping.", module_name
+                    "No LoRA weights found for module %s, skipping.",
+                    selected_module_name,
                 )
                 continue
 
@@ -300,13 +327,19 @@ class LoRAModelManager:
                 module_lora.lora_a,
                 module_lora.lora_b,
             )
-            logger.debug("Successfully loaded LoRA weights for module %s.", module_name)
+            logger.debug(
+                "Successfully loaded LoRA weights for module %s.",
+                selected_module_name,
+            )
         return True
 
     def _deactivate_adapter(self, lora_id: int):
         try:
             index = self.lora_index_to_id.index(lora_id)
             self.lora_index_to_id[index] = None
+            if self.lora_config.live_materialized_lora:
+                for module in self._iter_unique_modules():
+                    module.reset_lora(index)
         except ValueError:
             pass
 
@@ -348,6 +381,11 @@ class LoRAModelManager:
 
     def remove_all_adapters(self):
         """Remove all LoRAModels from the manager."""
+        if self.lora_config.live_materialized_lora:
+            for index, lora_id in enumerate(self.lora_index_to_id):
+                if lora_id is not None:
+                    for module in self._iter_unique_modules():
+                        module.reset_lora(index)
         self._registered_adapters.clear()
         self.lora_index_to_id = [None] * self.lora_slots
         self._active_adapters.clear()

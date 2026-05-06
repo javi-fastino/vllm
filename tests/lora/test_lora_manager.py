@@ -263,6 +263,74 @@ def test_get_dummy_lora_warmup_rank_for_fully_sharded_moe():
     assert manager.get_dummy_lora_warmup_rank(8) == 32
 
 
+def test_activate_adapter_deduplicates_aliased_lora_modules():
+    manager = LoRAModelManager.__new__(LoRAModelManager)
+    manager.modules = {}
+    manager.lora_index_to_id = [None]
+    manager._active_adapters = {}
+    manager._registered_adapters = {}
+    manager.is_pooling_model = False
+
+    class DummyLoRALayer:
+        def __init__(self) -> None:
+            self.set_calls = 0
+            self.reset_calls = 0
+
+        def set_lora(self, index, lora_a, lora_b) -> None:
+            self.set_calls += 1
+
+        def reset_lora(self, index) -> None:
+            self.reset_calls += 1
+
+    shared_module = DummyLoRALayer()
+    manager.modules = {
+        "model.layers.0.self_attn.q_proj": shared_module,
+        "model.self_decoder.decoder_layers.0.self_attn.q_proj": shared_module,
+    }
+    lora_model = LoRAModel(
+        1,
+        8,
+        {
+            "model.layers.0.self_attn.q_proj": LoRALayerWeights(
+                "model.layers.0.self_attn.q_proj",
+                8,
+                16,
+                torch.rand([8, 8]),
+                torch.rand([8, 8]),
+            ),
+        },
+    )
+    manager._registered_adapters[1] = lora_model
+
+    assert manager.activate_adapter(1)
+
+    assert shared_module.set_calls == 1
+    assert shared_module.reset_calls == 0
+
+
+def test_deactivate_live_materialized_adapter_resets_aliased_module_once():
+    manager = LoRAModelManager.__new__(LoRAModelManager)
+    manager.lora_config = LoRAConfig(max_loras=1, live_materialized_lora=True)
+    manager.lora_index_to_id = [1]
+
+    class DummyLoRALayer:
+        def __init__(self) -> None:
+            self.reset_calls = 0
+
+        def reset_lora(self, index) -> None:
+            self.reset_calls += 1
+
+    shared_module = DummyLoRALayer()
+    manager.modules = {
+        "model.layers.0.self_attn.q_proj": shared_module,
+        "model.self_decoder.decoder_layers.0.self_attn.q_proj": shared_module,
+    }
+
+    manager._deactivate_adapter(1)
+
+    assert shared_module.reset_calls == 1
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_lora_model_manager(default_vllm_config, dist_init, dummy_model, device):
     model = dummy_model

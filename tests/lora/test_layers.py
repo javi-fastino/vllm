@@ -743,6 +743,173 @@ def test_linear_parallel(
 
 
 @torch.inference_mode()
+def test_live_materialized_replicated_linear_applies_and_reverts_delta(
+    default_vllm_config, dist_init
+) -> None:
+    torch.set_default_device("cpu")
+    lora_config = LoRAConfig(
+        max_loras=1,
+        max_lora_rank=2,
+        lora_dtype=torch.float32,
+        live_materialized_lora=True,
+    )
+    linear = ReplicatedLinear(
+        4,
+        3,
+        bias=False,
+        params_dtype=torch.float32,
+        prefix="live_replicated",
+    )
+    linear.weight.data = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    base_weight = linear.weight.detach().clone()
+    lora_linear = ReplicatedLinearWithLoRA(linear)
+    lora_linear.create_lora_weights(1, lora_config)
+    lora_a = torch.tensor(
+        [[1.0, 2.0, 0.0, -1.0], [0.5, 0.0, 1.0, 1.5]],
+        dtype=torch.float32,
+    )
+    lora_b = torch.tensor(
+        [[1.0, -1.0], [0.25, 0.5], [2.0, 1.0]],
+        dtype=torch.float32,
+    )
+
+    lora_linear.set_lora(0, lora_a, lora_b)
+
+    expected_weight = base_weight + lora_b @ lora_a
+    torch.testing.assert_close(linear.weight, expected_weight)
+    input_tensor = torch.tensor([[1.0, 0.5, -1.0, 2.0]], dtype=torch.float32)
+    output = lora_linear(input_tensor)[0]
+    torch.testing.assert_close(output, input_tensor @ expected_weight.T)
+
+    lora_linear.reset_lora(0)
+
+    torch.testing.assert_close(linear.weight, base_weight)
+
+
+@torch.inference_mode()
+def test_live_materialized_row_parallel_linear_applies_and_reverts_delta(
+    default_vllm_config, dist_init
+) -> None:
+    torch.set_default_device("cpu")
+    lora_config = LoRAConfig(
+        max_loras=1,
+        max_lora_rank=2,
+        lora_dtype=torch.float32,
+        live_materialized_lora=True,
+    )
+    linear = RowParallelLinear(
+        4,
+        3,
+        bias=False,
+        params_dtype=torch.float32,
+        prefix="live_row",
+    )
+    linear.weight.data = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    base_weight = linear.weight.detach().clone()
+    lora_linear = RowParallelLinearWithLoRA(linear)
+    lora_linear.create_lora_weights(1, lora_config)
+    lora_a = torch.tensor(
+        [[1.0, 2.0, 0.0, -1.0], [0.5, 0.0, 1.0, 1.5]],
+        dtype=torch.float32,
+    )
+    lora_b = torch.tensor(
+        [[1.0, -1.0], [0.25, 0.5], [2.0, 1.0]],
+        dtype=torch.float32,
+    )
+
+    lora_linear.set_lora(0, lora_a, lora_b)
+
+    expected_weight = base_weight + lora_b @ lora_a
+    torch.testing.assert_close(linear.weight, expected_weight)
+
+    lora_linear.reset_lora(0)
+
+    torch.testing.assert_close(linear.weight, base_weight)
+
+
+@torch.inference_mode()
+def test_live_materialized_sharded_row_parallel_linear_skips_lora_kernel(
+    default_vllm_config, dist_init
+) -> None:
+    torch.set_default_device("cpu")
+    lora_config = LoRAConfig(
+        max_loras=1,
+        max_lora_rank=2,
+        fully_sharded_loras=True,
+        lora_dtype=torch.float32,
+        live_materialized_lora=True,
+    )
+    linear = RowParallelLinear(
+        4,
+        3,
+        bias=False,
+        params_dtype=torch.float32,
+        prefix="live_sharded_row",
+    )
+    linear.weight.data = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    lora_linear = RowParallelLinearWithShardedLoRA(linear)
+    lora_linear.create_lora_weights(1, lora_config)
+    lora_a = torch.tensor(
+        [[1.0, 2.0, 0.0, -1.0], [0.5, 0.0, 1.0, 1.5]],
+        dtype=torch.float32,
+    )
+    lora_b = torch.tensor(
+        [[1.0, -1.0], [0.25, 0.5], [2.0, 1.0]],
+        dtype=torch.float32,
+    )
+    lora_linear.set_lora(0, lora_a, lora_b)
+    input_tensor = torch.tensor([[1.0, 0.5, -1.0, 2.0]], dtype=torch.float32)
+    expected_output = input_tensor @ linear.weight.T
+
+    output = lora_linear(input_tensor)[0]
+
+    torch.testing.assert_close(output, expected_output)
+
+
+@torch.inference_mode()
+def test_live_materialized_merged_column_linear_applies_each_slice(
+    default_vllm_config, dist_init
+) -> None:
+    torch.set_default_device("cpu")
+    lora_config = LoRAConfig(
+        max_loras=1,
+        max_lora_rank=2,
+        lora_dtype=torch.float32,
+        live_materialized_lora=True,
+    )
+    linear = MergedColumnParallelLinear(
+        4,
+        [2, 3],
+        bias=False,
+        params_dtype=torch.float32,
+        prefix="live_merged_column",
+    )
+    linear.weight.data = torch.arange(20, dtype=torch.float32).reshape(5, 4)
+    base_weight = linear.weight.detach().clone()
+    lora_linear = MergedColumnParallelLinearWithLoRA(linear)
+    lora_linear.create_lora_weights(1, lora_config)
+    lora_a = [
+        torch.tensor([[1.0, 0.0, 2.0, -1.0], [0.5, 1.0, 0.0, 1.0]]),
+        torch.tensor([[0.0, 1.0, -1.0, 2.0], [1.0, 0.5, 1.0, 0.0]]),
+    ]
+    lora_b = [
+        torch.tensor([[1.0, 0.25], [-1.0, 2.0]]),
+        torch.tensor([[0.5, 1.0], [1.5, -0.5], [2.0, 0.0]]),
+    ]
+
+    lora_linear.set_lora(0, lora_a, lora_b)
+
+    expected_weight = base_weight.clone()
+    expected_weight[:2] += lora_b[0] @ lora_a[0]
+    expected_weight[2:5] += lora_b[1] @ lora_a[1]
+    torch.testing.assert_close(linear.weight, expected_weight)
+
+    lora_linear.reset_lora(0)
+
+    torch.testing.assert_close(linear.weight, base_weight)
+
+
+@torch.inference_mode()
 @pytest.mark.parametrize("num_loras", [1, 2, 4])
 @pytest.mark.parametrize("repeats", [1, 2, 3])
 @pytest.mark.parametrize("fully_shard", [True, False])

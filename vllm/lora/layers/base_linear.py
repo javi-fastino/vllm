@@ -156,7 +156,54 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
         )
         self.output_slices = (self.lora_b_stacked[0].shape[2],)
 
+    def _live_materialized_lora_enabled(self) -> bool:
+        return self.lora_config.live_materialized_lora and self.tp_size == 1
+
+    def _materialized_lora_slots(self) -> set[int]:
+        slots = getattr(self, "_live_materialized_lora_slots", None)
+        if slots is None:
+            slots = set()
+            self._live_materialized_lora_slots = slots
+        return slots
+
+    def _apply_live_materialized_lora_delta(self, index: int, sign: float) -> None:
+        base_weight = getattr(self.base_layer, "weight", None)
+        if base_weight is None:
+            return
+
+        output_offset = 0
+        with torch.no_grad():
+            for slice_index, output_size in enumerate(self.output_slices):
+                lora_a = self.lora_a_stacked[slice_index][index, 0]
+                lora_b = self.lora_b_stacked[slice_index][index, 0]
+                rank = min(lora_a.shape[0], lora_b.shape[1])
+                delta = torch.mm(
+                    lora_b[:, :rank].to(device=base_weight.device, dtype=torch.float32),
+                    lora_a[:rank, :].to(device=base_weight.device, dtype=torch.float32),
+                ).to(base_weight.dtype)
+                base_weight.data[
+                    output_offset : output_offset + delta.shape[0],
+                    : delta.shape[1],
+                ].add_(delta, alpha=sign)
+                output_offset += output_size
+
+    def _materialize_lora(self, index: int) -> None:
+        if not self._live_materialized_lora_enabled():
+            return
+        self._apply_live_materialized_lora_delta(index, sign=1.0)
+        self._materialized_lora_slots().add(index)
+
+    def _restore_materialized_lora(self, index: int) -> None:
+        if not self._live_materialized_lora_enabled():
+            return
+        materialized_slots = self._materialized_lora_slots()
+        if index not in materialized_slots:
+            return
+        self._apply_live_materialized_lora_delta(index, sign=-1.0)
+        materialized_slots.remove(index)
+
     def reset_lora(self, index: int):
+        self._restore_materialized_lora(index)
         for s_index in range(self.n_slices):
             self.lora_a_stacked[s_index][index] = 0
             self.lora_b_stacked[s_index][index] = 0
@@ -188,6 +235,7 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
         self.lora_b_stacked[0][index, 0, : lora_b.shape[0], : lora_b.shape[1]].copy_(
             lora_b, non_blocking=True
         )
+        self._materialize_lora(index)
 
     def apply(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
         # is_forward_context_available for tower modules
@@ -213,6 +261,9 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
     def _apply_lora_to_output(
         self, x: torch.Tensor, output: torch.Tensor
     ) -> torch.Tensor:
+        if self._live_materialized_lora_enabled():
+            return output
+
         original_shape = output.shape if output.ndim == 3 else None
 
         # In transformers backend, x and output have extra batch dimension like
