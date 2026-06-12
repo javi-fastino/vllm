@@ -37,6 +37,8 @@ def _mcp_apply(x, bias, layer: "ColumnParallelLinearWithLoRA"):
 
     x = x.view(-1, x.shape[-1])
     output, out_orig_shape = output.view(-1, output.shape[-1]), output.shape
+    if layer._live_materialized_lora_enabled():
+        return output.view(*out_orig_shape)
 
     # Since communication is needed, the buffer is directly initialized as a
     # tensor rather than a tuple of tensor.
@@ -324,6 +326,7 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
                 self.lora_b_stacked[i][
                     index, 0, : lora_b_i.shape[0], : lora_b_i.shape[1]
                 ].copy_(lora_b_i, non_blocking=True)
+        self._materialize_lora(index)
 
     def apply(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
         merged_cls = maybe_get_oot_by_class(MergedColumnParallelLinear)

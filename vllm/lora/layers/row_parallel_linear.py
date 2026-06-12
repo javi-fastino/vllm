@@ -120,6 +120,9 @@ class RowParallelLinearWithShardedLoRA(RowParallelLinearWithLoRA):
 
         x = x.view(-1, x.shape[-1])
         output, out_orig_shape = output.view(-1, output.shape[-1]), output.shape
+        if self._live_materialized_lora_enabled():
+            return output.view(*out_orig_shape)
+
         buffer = torch.zeros(
             (self.n_slices, x.shape[0], self.lora_a_stacked[0].shape[2]),
             dtype=torch.float32,
